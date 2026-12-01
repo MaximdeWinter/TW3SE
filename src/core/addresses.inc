@@ -173,6 +173,10 @@ FUNC_OPT("CMemoryFileReader::CMemoryFileReader", 0x026f6400, "48 8D 05 ?? ?? ?? 
 // GetLocStringByKey and GetLocStringByKeyExt call it, and Flash's [[key]] texts (CScaleformTranslator::Translate)
 FUNC_OPT("CLocalizationManager::GetStringByStringKey", 0x02352d90, "40 53 57 41 56 41 57 48 83 EC 48 48 83 79 08 00 4D 8B F8 4C 8B F2 48 8B F9 75 ?? B2 01 E8")
 FUNC_OPT("CLocalizationManager::GetLocalizedText", 0x0235bf70, "48 89 5C 24 08 48 89 6C 24 10 48 89 74 24 18 57 48 83 EC 40 33 ED 41 8B D8 48 8B FA 48 8B F1 45 85 C0")
+// the language pack of a string id (text, voice, lip sync) - read in 5.02 (30.11.), the 5.0 RVA not known: found by signature
+FUNC_OPT("CLocalizationManager::GetLanguagePack", 0, "48 89 5C 24 20 89 54 24 10 55 57 41 54 41 56 41 57 48 83 EC")
+FUNC_OPT("CLocalizationManager::RequestLanguagePack", 0, "89 54 24 10 53 55 57 41 54 41 57 48 83 EC 30 4C 8B F9 8B FA")
+FUNC_OPT("CLocalizationManager::ReleaseLanguagePack", 0, "48 89 5C 24 08 48 89 74 24 20 89 54 24 10 57 48 83 EC 20 83")
 // every CObject of the engine: a pointer to {CObject** data, u32 count, ..., lock at +0x20}; freed slots are null
 // (read in the GC's mark pass; 402668 live of 407539 in a Velen save)
 GLOBAL("GObjectsMap", "CObjectsGC_MarkAndSweep::MarkReachable", 0x2e, 3, 7, "48 8B 35 ?? ?? ?? ?? 4C 8D B5 78 00 01 00")

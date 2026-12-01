@@ -162,7 +162,13 @@ bool LocKeySet(const char* key, const char* text) {
         cmd = true;
         RegisterCommand("lockeys", &CmdLocKeys, "lockeys [off|on]: TW3SE's localisation keys and how often the game asked (off: the game's own handler)");
     }
-    if (!key || !*key || !text) return false;
+    if (!key || !*key) return false;
+    if (!text) {  // the key goes: the game's own text again (a key a strings file no longer has)
+        std::unique_lock<std::shared_mutex> l(g_mx);
+        g_keys.erase(key);
+        g_count.store(static_cast<int>(g_keys.size()));
+        return true;
+    }
     EnsureEngineHook();
     if (!EnsureHandler()) return false;
     std::unique_lock<std::shared_mutex> l(g_mx);

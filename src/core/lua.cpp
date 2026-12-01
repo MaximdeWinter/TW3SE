@@ -661,6 +661,16 @@ std::string WriteValue(lua_State* L, int idx, void* addr, void* type) {
         // crashes 45 s to 5 min later). Lua never discards it (at worst it lives on).
         if (o->block) g_newBlocks.erase(o->block);
         return "";
+    } else if (kind == 8) {  // a soft handle (32 bytes, the path a String at +0x10): a resource path
+        // The resource it has loaded is let go (its two words cleared; its reference kept - safe, at worst a leak), so
+        // the next use loads the new path: CGameResource.defaultPlayerTemplate, which every world change and load
+        // makes the player from (28.11.: set, the next world's player came from the new template).
+        size_t len = 0;
+        const char* s = lua_tolstring(L, idx, &len);
+        if (!s) return "a resource path is needed for " + tn;
+        void* z[2] = {nullptr, nullptr};
+        if (!SafeWrite(addr, z, sizeof z)) return "the soft handle could not be cleared";
+        return WriteStringField(static_cast<char*>(addr) + 0x10, s, len) ? "" : "the path could not be written";
     } else {
         return "fields of type " + tn + " are read-only from Lua";
     }
@@ -3633,6 +3643,24 @@ int LTextSet(lua_State* L) {
     return 1;
 }
 
+// w3.text.alias(id, other): the game reads the line `other` wherever it asks for `id` - its text, its voice and its
+// lip sync (a story scene's line too); nil gives the game's own back. For a DLC's lines standing in for the
+// game's: the scenes keep their ids. Belongs to the mod that set it (localias.cpp).
+int LTextAlias(lua_State* L) {
+    lua_Integer id = luaL_checkinteger(L, 1);
+    if (id <= 0 || id > 0xffffffffLL) return luaL_error(L, "w3.text.alias: a string id is a positive number");
+    if (lua_isnoneornil(L, 2)) {
+        lua_pushboolean(L, LocAliasClear(static_cast<uint32_t>(id)));
+        return 1;
+    }
+    lua_Integer to = luaL_checkinteger(L, 2);
+    if (to <= 0 || to > 0xffffffffLL) return luaL_error(L, "w3.text.alias: a string id is a positive number");
+    if (!LocAliasSet(static_cast<uint32_t>(id), static_cast<uint32_t>(to), g_curMod))
+        return luaL_error(L, "w3.text.alias: the game's language pack functions are not found in this build");
+    lua_pushboolean(L, 1);
+    return 1;
+}
+
 // --- the quest graph, live (layout from docs/FINDINGS_STORY_SPRUNG.md S1c, checked in TickActiveBlocks
 // and ActivateBlock of this build): a CQuestThread keeps its active blocks at +0x68 (count +0x70; 24-byte entries
 // {block, data, state}) and its child threads at +0x90 (count +0x98). The offsets are below 0x80 (one-byte
@@ -4716,10 +4744,24 @@ int LTexTest(lua_State* L) {
     lua_pushboolean(L, 1);
     return 1;
 }
-// w3._tex_pin(depot path, DDS file under tw3se or absolute) -> true | nil, error; w3._tex_unpin(depot path) -> bool
+// w3._tex_pin(depot path, DDS file under tw3se or absolute [, {l, a, b, c} a tone]) -> true | nil, error;
+// w3._tex_unpin(depot path) -> bool
 int LTexPin(lua_State* L) {
     std::string err;
-    if (!TexturePin(luaL_checkstring(L, 1), BlendPath(luaL_checkstring(L, 2)), &err)) {
+    TexTint tint;
+    const bool toned = lua_istable(L, 3);
+    if (toned) {
+        lua_getfield(L, 3, "l");
+        tint.l = static_cast<float>(luaL_optnumber(L, -1, 1));
+        lua_getfield(L, 3, "a");
+        tint.a = static_cast<float>(luaL_optnumber(L, -1, 0));
+        lua_getfield(L, 3, "b");
+        tint.b = static_cast<float>(luaL_optnumber(L, -1, 0));
+        lua_getfield(L, 3, "c");
+        tint.c = static_cast<float>(luaL_optnumber(L, -1, 1));
+        lua_pop(L, 4);
+    }
+    if (!TexturePin(luaL_checkstring(L, 1), BlendPath(luaL_checkstring(L, 2)), &err, toned ? &tint : nullptr)) {
         lua_pushnil(L);
         lua_pushstring(L, err.c_str());
         return 2;
@@ -6211,11 +6253,20 @@ void OwnerTable(lua_State* L, const char* list) {  // pushes "tw3se.owner.<list>
     lua_setfield(L, LUA_REGISTRYINDEX, key.c_str());
 }
 
-// Adds the function at fnIdx to the list, owned by the current mod. Returns its index (a handle).
+// Adds the function at fnIdx to the list, owned by the current mod. Returns its index (a handle). A handle is never
+// given out twice (30.11.: a mod's files called w3.off_tick with the handle they kept from before their mod loaded
+// again - a freed index went to another mod's new tick and that handle took it out).
 lua_Integer AddFn(lua_State* L, const char* list, int fnIdx) {
     fnIdx = lua_absindex(L, fnIdx);
+    std::string next = std::string("tw3se.next.") + list;
+    lua_getfield(L, LUA_REGISTRYINDEX, next.c_str());
+    lua_Integer n = lua_isinteger(L, -1) ? lua_tointeger(L, -1) : 1;
+    lua_pop(L, 1);
     lua_getfield(L, LUA_REGISTRYINDEX, list);
-    lua_Integer n = static_cast<lua_Integer>(lua_rawlen(L, -1)) + 1;  // a border: n is free
+    lua_Integer border = static_cast<lua_Integer>(lua_rawlen(L, -1)) + 1;  // a border: free
+    if (border > n) n = border;
+    lua_pushinteger(L, n + 1);
+    lua_setfield(L, LUA_REGISTRYINDEX, next.c_str());
     lua_pushvalue(L, fnIdx);
     lua_rawseti(L, -2, n);
     lua_pop(L, 1);
@@ -6645,8 +6696,18 @@ int LBundlePaths(lua_State* L) {
 
 // w3._lockey(key, text): GetLocStringByKeyExt answers the key with the text, in C (lockeys.cpp); false when that
 // handler could not go on (the Lua hook of lua_lib.inc answers then)
-int LLocKey(lua_State* L) {
-    lua_pushboolean(L, LocKeySet(luaL_checkstring(L, 1), luaL_checkstring(L, 2)));
+int LLocKey(lua_State* L) {  // w3._lockey(key[, text]): without a text the key goes
+    lua_pushboolean(L, LocKeySet(luaL_checkstring(L, 1), lua_isnoneornil(L, 2) ? nullptr : luaL_checkstring(L, 2)));
+    return 1;
+}
+
+// w3._mod_off(folder name): true when mods.settings switches <game>\Mods\<name> off (Enabled=0 or false)
+int LModOff(lua_State* L) {
+    const char* p = luaL_checkstring(L, 1);
+    int n = MultiByteToWideChar(CP_UTF8, 0, p, -1, nullptr, 0);
+    std::wstring w(n > 0 ? n - 1 : 0, L'\0');
+    if (n > 0) MultiByteToWideChar(CP_UTF8, 0, p, -1, &w[0], n);
+    lua_pushboolean(L, GameModSwitchedOff(w));
     return 1;
 }
 
@@ -7337,13 +7398,13 @@ lua_State* State() {
                            {"pose_wave", &LPoseWave}, {"pose_restore", &LPoseRestore},
                            {"pose_watch", &LPoseWatch}, {"pose", &LPose}, {"new", &LNew}, {"native", &LNative},
                            {"hook", &LHook}, {"unhook", &LUnhook}, {"key_down", &LKeyDown}, {"_key", &LKeyCode},
-                           {"_key_exact", &LKeyExact}, {"_on_key", &LOnKeyFn}, {"off_key", &LOffKey}, {"_as", &LAs}, {"_call_as", &LCallAs}, {"_bundle_paths", &LBundlePaths}, {"_lockey", &LLocKey}, {"script_profile", &LScriptProfile}, {"_ui_flag", &LUiFlag},
+                           {"_key_exact", &LKeyExact}, {"_on_key", &LOnKeyFn}, {"off_key", &LOffKey}, {"_as", &LAs}, {"_call_as", &LCallAs}, {"_bundle_paths", &LBundlePaths}, {"_lockey", &LLocKey}, {"_mod_off", &LModOff},{"script_profile", &LScriptProfile}, {"_ui_flag", &LUiFlag},
                            {"profile", &LProfile}, {"_save_write", &LSaveWrite}, {"_save_read", &LSaveRead},
                            {"on_load", &LOnLoad}, {"on_save", &LOnSave}, {"_run_list", &LRunList},
                            {"plugin_reload", &LPluginReload}, {"dlc_scans", &LDlcScans}, {"_state", &LState}, {"off_load", &LOffLoad},
                            {"off_save", &LOffSave}, {"pose_stop", &LPoseStop}, {"_params", &LParams},
                            {"_member", &LMember}, {"all", &LAll}, {"_text_set", &LTextSet},
-                           {"_quest_blocks", &LQuestBlocks}, {"_quest_children", &LQuestChildren},
+                           {"_text_alias", &LTextAlias}, {"_quest_blocks", &LQuestBlocks}, {"_quest_children", &LQuestChildren},
                            {"_quest_activate", &LQuestActivate}, {nullptr, nullptr}};
     luaL_newlib(L, w3);
     lua_setglobal(L, "w3");
@@ -7865,6 +7926,7 @@ void UnloadMod(lua_State* L, const std::string& key) {
     for (const char* list : {"tw3se.ticks", "tw3se.draws", "tw3se.ui", "tw3se.reloads", "tw3se.keys", "tw3se.loads",
                              "tw3se.saves"}) fns += RemoveModFns(L, list, key);
     fns += LocTextDropOwner(key);  // its replaced texts
+    fns += LocAliasDropOwner(key);  // its aliased string ids
     fns += VUnhookOwner(L, key);   // its virtual hooks
     fns += OffLineOwner(L, key);   // its watched script lines
     fns += FaceClearOwner(key);    // its faces (w3.face) go back to the game

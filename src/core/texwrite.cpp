@@ -423,6 +423,62 @@ std::string ParseDds(const std::vector<uint8_t>& b, Pin* p) {
     return "";
 }
 
+// --- a tone on a BC1 DDS (w3.texture.write's tint, 29.11., the character editor's skin tones on one picture per skin
+// type): each block's two end colours moved in CIE Lab (L* times l, a* and b* times c and then plus a and b; sRGB,
+// D65 - a darker skin is less colourful too, c), its indices
+// kept - the block stays as its encoder made it, on every level, and its 16 texels, mixes of the two ends, move with
+// them. The 65536 colours a 565 end can be are looked up in a table made once per call.
+float SrgbToLinear(float c) { return c <= 0.04045f ? c / 12.92f : std::pow((c + 0.055f) / 1.055f, 2.4f); }
+float LinearToSrgb(float c) {
+    c = (std::max)(0.0f, (std::min)(1.0f, c));
+    return c <= 0.0031308f ? c * 12.92f : 1.055f * std::pow(c, 1 / 2.4f) - 0.055f;
+}
+uint16_t TintColour(uint16_t v, const TexTint& t) {
+    int c[3];
+    From565(v, c);
+    float r = SrgbToLinear(c[0] / 255.0f), g = SrgbToLinear(c[1] / 255.0f), b = SrgbToLinear(c[2] / 255.0f);
+    const float xn = 0.95047f, zn = 1.08883f;
+    float X = (0.4124f * r + 0.3576f * g + 0.1805f * b) / xn, Y = 0.2126f * r + 0.7152f * g + 0.0722f * b,
+          Z = (0.0193f * r + 0.1192f * g + 0.9505f * b) / zn;
+    auto f = [](float q) { return q > 0.008856f ? std::cbrt(q) : 7.787f * q + 16 / 116.0f; };
+    float fx = f(X), fy = f(Y), fz = f(Z);
+    float Ls = (116 * fy - 16) * t.l, as = 500 * (fx - fy) * t.c + t.a, bs = 200 * (fy - fz) * t.c + t.b;
+    fy = (Ls + 16) / 116, fx = fy + as / 500, fz = fy - bs / 200;
+    auto fi = [](float q) { return q * q * q > 0.008856f ? q * q * q : (q - 16 / 116.0f) / 7.787f; };
+    X = fi(fx) * xn, Y = fi(fy), Z = fi(fz) * zn;
+    r = 3.2406f * X - 1.5372f * Y - 0.4986f * Z;
+    g = -0.9689f * X + 1.8758f * Y + 0.0415f * Z;
+    b = 0.0557f * X - 0.2040f * Y + 1.0570f * Z;
+    int o[3] = {static_cast<int>(LinearToSrgb(r) * 255 + 0.5f), static_cast<int>(LinearToSrgb(g) * 255 + 0.5f),
+                static_cast<int>(LinearToSrgb(b) * 255 + 0.5f)};
+    return To565(o);
+}
+void TintBC1(Pin& p, const TexTint& t) {
+    std::vector<uint16_t> lut(65536);
+    for (uint32_t v = 0; v < 65536; ++v) lut[v] = TintColour(static_cast<uint16_t>(v), t);
+    for (auto& level : p.mips)
+        for (size_t at = 0; at + 8 <= level.size(); at += 8) {
+            uint8_t* blk = &level[at];
+            uint16_t c0, c1, n0, n1;
+            uint32_t idx;
+            memcpy(&c0, blk, 2), memcpy(&c1, blk + 2, 2), memcpy(&idx, blk + 4, 4);
+            n0 = lut[c0], n1 = lut[c1];
+            const bool four = c0 > c1;  // four colours; else three and a transparent black (index 3)
+            if (four && n0 == n1) {
+                idx = 0;  // (both ends on one colour: as three colours index 3 would turn black)
+            } else if (four ? n0 < n1 : n0 > n1) {
+                std::swap(n0, n1);
+                uint32_t o = 0;
+                for (int i = 0; i < 16; ++i) {
+                    uint32_t k = (idx >> (2 * i)) & 3;
+                    o |= (four || k < 2 ? k ^ 1 : k) << (2 * i);
+                }
+                idx = o;
+            }
+            memcpy(blk, &n0, 2), memcpy(blk + 2, &n1, 2), memcpy(blk + 4, &idx, 4);
+        }
+}
+
 // The texture of one of the render texture's ids: the resource (borrowed) and its description, null if none.
 ID3D12Resource* ResAt(void* rt, uint32_t off, D3D12_RESOURCE_DESC* d) {
     uintptr_t dd = GpuDeviceData(), res = 0;
@@ -551,8 +607,9 @@ bool PinRecord(Pin& p, int s, ID3D12Resource* res, const D3D12_RESOURCE_DESC& d,
 
 }  // namespace
 
-// w3.texture.write: the DDS pinned on the texture (main thread). Its size has to be the texture's full size.
-bool TexturePin(const char* path, const std::wstring& dds, std::string* err) {
+// w3.texture.write: the DDS pinned on the texture (main thread), with a tone if given (BC1 only). Its size has to be
+// the texture's full size.
+bool TexturePin(const char* path, const std::wstring& dds, std::string* err, const TexTint* tint) {
     if (!OnMainThread()) {
         *err = "main thread only";
         return false;
@@ -582,6 +639,13 @@ bool TexturePin(const char* path, const std::wstring& dds, std::string* err) {
     p.path = path;
     *err = ParseDds(bytes, &p);
     if (!err->empty()) return false;
+    if (tint) {
+        if (p.fam != 1) {
+            *err = "a tone goes on a BC1 (DXT1) DDS only";
+            return false;
+        }
+        TintBC1(p, *tint);
+    }
     uint16_t full[2] = {};  // the full size: u16 width, u16 height at +0x9c (5.02: 0x1000, 0x1000 of a 4096 face)
     if (SafeRead(static_cast<char*>(rt) + 0x9c, full, 4) && full[0] && (full[0] != p.w || full[1] != p.h)) {
         *err = "the DDS is " + std::to_string(p.w) + " x " + std::to_string(p.h) + ", the texture " +
@@ -1168,7 +1232,41 @@ std::string ComposeStamp(void* rt, const StampJob& job) {
 struct EyeLayers {
     uint32_t w = 0, h = 0, n = 0;
     std::vector<uint8_t> data;
+    std::vector<uint8_t> glow;  // the veins (3 and 4) blurred: their halo above 0.7 (made at the first mix)
 };
+
+// the veins' halo: both vein layers blurred twice by a box of `r` pixels (about a Gauss)
+void MakeEyeGlow(EyeLayers& L) {
+    const uint32_t W = L.w, H = L.h, N = L.n;
+    const int r = (std::max)(2, static_cast<int>(W / 80));
+    std::vector<float> a(static_cast<size_t>(W) * H), b(a.size());
+    for (size_t i = 0; i < a.size(); ++i)
+        a[i] = (std::min)(255.0f, static_cast<float>(L.data[i * N + 3]) + L.data[i * N + 4]);
+    auto box = [&](std::vector<float>& src, std::vector<float>& dst, bool across) {
+        const uint32_t lines = across ? H : W, len = across ? W : H;
+        Pool().For(lines, [&](size_t l0, size_t l1) {
+            for (size_t ln = l0; ln < l1; ++ln) {
+                auto at = [&](int k) -> size_t {
+                    k = (std::max)(0, (std::min)(static_cast<int>(len) - 1, k));
+                    return across ? ln * W + k : static_cast<size_t>(k) * W + ln;
+                };
+                float sum = 0;
+                for (int k = -r; k <= r; ++k) sum += src[at(k)];
+                for (uint32_t i = 0; i < len; ++i) {
+                    dst[at(static_cast<int>(i))] = sum / (2 * r + 1);
+                    sum += src[at(static_cast<int>(i) + r + 1)] - src[at(static_cast<int>(i) - r)];
+                }
+            }
+        }, 16);
+    };
+    for (int pass = 0; pass < 2; ++pass) {
+        box(a, b, true);
+        box(b, a, false);
+    }
+    // (scaled so a vein's middle shows its halo at about full)
+    L.glow.resize(a.size());
+    for (size_t i = 0; i < a.size(); ++i) L.glow[i] = static_cast<uint8_t>((std::min)(255.0f, a[i] * 6.0f));
+}
 std::map<std::wstring, std::unique_ptr<EyeLayers>> g_eyeLayers;  // the worker's own
 struct EyeJob {
     std::string path;
@@ -1215,9 +1313,27 @@ std::string ComposeEye(void* rt, const EyeJob& job) {
     std::vector<uint8_t> top(4ull * W * H);
     // (the white's colour against the layers' own: (240, 236, 232) is "as drawn")
     const float ref[3] = {240 / 255.0f, 236 / 255.0f, 232 / 255.0f};
-    const float base1 = (std::min)(1.0f, k.veins / 0.35f);
-    const float heavy = (std::max)(0.0f, (std::min)(1.0f, (k.veins - 0.35f) / 0.65f));
-    const float red = 0.35f * (std::max)(0.0f, (std::min)(1.0f, (k.veins - 0.5f) / 0.5f));
+    // (27.11.: 0.7 is what 1 was; above it the veins pierce through - denser and opaque, their colour
+    // saturated and at full light whatever the white, a halo of it round them; no tint of the whole white any more)
+    const float old = (std::min)(1.0f, k.veins / 0.7f);
+    const float base1 = (std::min)(1.0f, old / 0.35f);
+    const float heavy = (std::max)(0.0f, (std::min)(1.0f, (old - 0.35f) / 0.65f));
+    float boost = (std::max)(0.0f, (std::min)(1.0f, (k.veins - 0.7f) / 0.3f));
+    boost = boost * boost * (3 - 2 * boost);
+    if (boost > 0 && L->glow.empty()) MakeEyeGlow(*L);
+    // the veins' colour, saturated and brightened by the boost
+    float vc[3];
+    {
+        const float grey = (k.vein[0] + k.vein[1] + k.vein[2]) / 3;
+        float most = 0;
+        for (int c = 0; c < 3; ++c) {
+            vc[c] = (std::max)(0.0f, k.vein[c] + (k.vein[c] - grey) * 0.8f * boost);
+            most = (std::max)(most, vc[c]);
+        }
+        // (at full boost its brightest channel at full light)
+        const float lift = most > 0 ? 1 + ((1 / most) - 1) * boost : 1;
+        for (int c = 0; c < 3; ++c) vc[c] = (std::min)(1.0f, vc[c] * lift);
+    }
     Pool().For(H, [&](size_t y0, size_t y1) {
         for (size_t y = y0; y < y1; ++y)
             for (uint32_t x = 0; x < W; ++x) {
@@ -1226,9 +1342,18 @@ std::string ComposeEye(void* rt, const EyeJob& job) {
                 for (int c = 0; c < 3; ++c) base[c] = l[c] / 255.0f * (k.white[c] / ref[c]);
                 float lum = 0.30f * base[0] + 0.59f * base[1] + 0.11f * base[2];
                 float v = (std::min)(1.0f, l[3] / 255.0f * base1 + l[4] / 255.0f * heavy);
+                float g = 0;
+                if (boost > 0) {
+                    v = (std::min)(1.0f, v * (1 + 2.5f * boost) + l[4] / 255.0f * 0.6f * boost);
+                    g = L->glow[y * W + x] / 255.0f * boost;
+                }
+                // (their light: shaded by the white as drawn, a dark white no longer dims them - on a black white
+                // they were half their colour)
+                const float shade = (0.55f + 0.6f * lum + 0.45f * (1 - lum)) * (1 - boost) + boost;
                 for (int c = 0; c < 3; ++c) {
-                    base[c] = base[c] * (1 - red) + base[c] * k.vein[c] * 1.6f * red;
-                    base[c] = base[c] * (1 - v) + k.vein[c] * (0.55f + 0.6f * lum) * v;
+                    const float vein = (std::min)(1.0f, vc[c] * shade);
+                    base[c] = base[c] * (1 - v) + vein * v;
+                    base[c] = (std::min)(1.0f, base[c] + vein * g * 0.9f);
                 }
                 float t = l[6] / 255.0f, m = l[5] / 255.0f;
                 float detail = (k.cat ? l[9] : l[7]) / 255.0f * 2;

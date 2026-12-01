@@ -142,7 +142,9 @@ sl::Result GetStateHook(const sl::ViewportHandle& viewport, sl::DLSSGState& st, 
 
 // Once Streamline's interposer is in the process (the overlay's start): its tag functions hooked, to watch them.
 void InstallStreamlineWatch() {
-    if (g_installed) return;
+    // (a debugging aid, config streamline_watch = on: it hooks functions of NVIDIA's sl.interposer.dll in every game
+    // with DLSS, and a player gains nothing from it)
+    if (g_installed || !ConfigBool("streamline_watch", false)) return;
     HMODULE sl = GetModuleHandleW(L"sl.interposer.dll");
     if (!sl) return;
     g_installed = true;
@@ -173,7 +175,7 @@ void InstallStreamlineWatch() {
 // overlaystats: what the game tagged so far, by type
 std::string StreamlineTagStats() {
     std::lock_guard<std::mutex> l(g_mx);
-    if (!g_installed) return "Streamline: not in the game";
+    if (!g_installed) return "Streamline watch off (streamline_watch = on in tw3se.config)";
     std::string s = g_seen.empty() ? "Streamline: no tags seen" : "Streamline tags:";
     for (auto& e : g_seen) s += " " + std::string(TypeName(e.first)) + "(" + std::to_string(e.first) + ") x" + std::to_string(e.second);
     char fg[200];

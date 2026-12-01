@@ -967,7 +967,9 @@ end
 -- block format (BC1 for most diffuse maps); its levels go block for block into the texture, from the next frame on,
 -- and again whenever the streaming loads the texture anew. Every object with that texture shows it.
 w3.texture = w3.texture or {}
-function w3.texture.write(path, dds) return w3._tex_pin(path, dds) end  -- true | nil, why
+-- (tint {l, a, b, c}: a tone on a BC1 DDS in CIE Lab - L* times l, a* and b* times c, plus a and b - each block's ends
+-- moved)
+function w3.texture.write(path, dds, tint) return w3._tex_pin(path, dds, tint) end  -- true | nil, why
 function w3.texture.release(path) return w3._tex_unpin(path) end        -- the streaming brings the game's back
 -- tattoos and scars on a pinned BC1 texture: w3.texture.stamp(path, position map file, {layer, ...}), each layer
 -- {motif = file, x, y, z, nx, ny, nz, size, turn, opacity, flip, ink = {r, g, b}}; every call composes them all anew
@@ -3192,6 +3194,7 @@ w3.text = {}
 w3.text.set = w3._text_set                       -- w3.text.set(id, text); nil gives the game's text back
 function w3.text.get(id) return w3.call("GetLocStringById", id) end
 function w3.text.clear(id) return w3._text_set(id, nil) end
+w3.text.alias = w3._text_alias                   -- w3.text.alias(id, other): text, voice and mouth of `other`; nil: own
 
 local function dialog() return w3.hud.module("DialogModule") or error("no dialogue module (main menu)") end
 function w3.scene.choices()  -- the choices on screen now: {text, disabled}
@@ -4012,6 +4015,10 @@ do
   end
   function w3._loctext(key, text)  -- a text for a localisation key of TW3SE's (the menu pages, w3.items' names)
     texts[key] = text
+    if text == nil then  -- the key goes (a strings file no longer has it)
+      if w3._lockey then pcall(w3._lockey, key) end
+      return
+    end
     if not sentLang then sentLang = w3.lang() end
     send(key, text)
     if not langWatch then
@@ -4553,6 +4560,10 @@ R"TW3SELIB(
 -- Texts without .w3strings (1.2): Mods\<mod>\tw3se\strings\<language>.txt (and tw3se\strings\) with lines
 -- `key = text`. The game gets the text of its language for each key (GetLocStringByKeyExt: menu labels, option names,
 -- item names), English when the language has none. "#" starts a comment line; "\n" in a text is a line break.
+-- 1.4.5: a mod that mods.settings switches off brings no texts. A changed, new or removed file in a strings folder
+-- is read again while the game runs (ItemXL writes its $text there): once a second the folders are looked at, and a
+-- change is read when the next look finds it the same (a file being written is read whole). w3.strings.reload()
+-- reads every folder at once, the strings folder of a mod that had none at the start too.
 do
   local function parse(text, into, lang)
     for line in (text or ""):gmatch("[^\r\n]+") do
@@ -4565,31 +4576,77 @@ do
       end
     end
   end
+  local function lang_of(e) return not e.dir and e.name:match("^(%a%a%a?%a?)%.[tT][xX][tT]$") end
   local function load_dir(dir, into)
     for _, e in ipairs(w3.fs.list(dir) or {}) do
-      local lang = not e.dir and e.name:match("^(%a%a%a?%a?)%.[tT][xX][tT]$")
+      local lang = lang_of(e)
       if lang then parse(w3.fs.read(dir .. "\\" .. e.name), into, lang:upper()) end
     end
   end
-  function w3._load_strings()
-    local keys = {}
+  local folders = {}    -- the strings folders found at the last full read
+  local fromFiles = {}  -- key -> true: the keys the files gave at the last read
+  local ready = false   -- the game ticks (before that, asking the language leaves the start hanging)
+  local seen, pending   -- what the folders held at the last read, and a change seen once
+  local function find_folders()
     local game = w3.fs.folder("game")
-    load_dir(w3.fs.folder("tw3se") .. "\\strings", keys)
+    folders = {w3.fs.folder("tw3se") .. "\\strings"}
     for _, m in ipairs(w3.fs.list(game .. "\\Mods") or {}) do
-      if m.dir then load_dir(game .. "\\Mods\\" .. m.name .. "\\tw3se\\strings", keys) end
+      if m.dir and not (w3._mod_off and w3._mod_off(m.name)) then
+        local d = game .. "\\Mods\\" .. m.name .. "\\tw3se\\strings"
+        if w3.fs.list(d) then folders[#folders + 1] = d end
+      end
     end
+  end
+  local function stamp()  -- each text file of the folders with its size and time
+    local parts = {}
+    for _, d in ipairs(folders) do
+      for _, e in ipairs(w3.fs.list(d) or {}) do
+        if lang_of(e) then parts[#parts + 1] = d .. "\\" .. e.name .. "|" .. tostring(e.size) .. "|" .. tostring(e.mtime) end
+      end
+    end
+    return table.concat(parts, "\n")
+  end
+  local function read_all()
+    seen, pending = stamp(), nil
+    local keys = {}
+    for _, d in ipairs(folders) do load_dir(d, keys) end
     local n = 0
     for key, byLang in pairs(keys) do
       w3._loctext(key, byLang)
       n = n + 1
     end
+    for key in pairs(fromFiles) do
+      if not keys[key] then w3._loctext(key, nil) end
+    end
+    fromFiles = {}
+    for key in pairs(keys) do fromFiles[key] = true end
     return n
+  end
+  function w3._load_strings()
+    find_folders()
+    return read_all()
+  end
+  local function watch()
+    local s = stamp()
+    if s == seen then pending = nil return end
+    if s ~= pending then pending = s return end
+    local n = read_all()
+    print("strings: read again, " .. n .. " text key(s)")
+  end
+  w3.strings = w3.strings or {}
+  -- w3.strings.reload(): every strings folder read again now; the number of text keys (0 before the game ticks, the
+  -- first read comes then)
+  function w3.strings.reload()
+    if not ready then return 0 end
+    return w3._load_strings()
   end
   -- once the game ticks: at the start the engine is not up (the language and the key table asked then leave the
   -- game's name pool locked, and the start hangs)
   w3._as("tw3se", w3.after, 1, function()
+    ready = true
     local ok, n = pcall(w3._load_strings)
     if not ok then print("strings: " .. tostring(n)) elseif n > 0 then print("strings: " .. n .. " text key(s) from the mods' strings folders") end
+    w3._as("tw3se", w3.every, 1, function() pcall(watch) end)
   end)
 end
 )TW3SELIB"

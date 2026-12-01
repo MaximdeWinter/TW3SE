@@ -102,7 +102,9 @@ element, `a[#a + 1] = v` appends. This works for numbers, names, enums, strings,
 and structs (`a:insert({typeName = "poison"})`). Removing a struct that holds strings or objects returns `true`. A
 whole array field takes a table or another array of the same element type (`t.usedAppearances = {"a", "b"}`,
 `t.flatCompiledData = other.flatCompiledData`). A pointer field or element takes the object itself; the game's
-object it came from keeps owning it. An object as a whole is read-only.
+object it came from keeps owning it. A soft handle takes a path: the resource it had loaded is let go, and the
+next use loads the new one (`res.defaultPlayerTemplate = [[...\my_player.w2ent]]` on each `CWitcherGameResource`:
+every world change, load and new game makes the player from that template). An object as a whole is read-only.
 
 A map works like a Lua table:
 
@@ -812,6 +814,17 @@ shows the new pixels, the heads of patch 5.02 too (their material stays the one 
 the same). The texture keeps them while the streaming loads it at another size: TW3SE writes them again. It returns
 true, or nil and the reason (another size, another format, the texture not loaded).
 
+`w3.texture.write(path, dds, tint)` puts a BC1 (DXT1) DDS on with a tone: `tint` is `{l, a, b, c}` in CIE Lab, L*
+times `l`, a* and b* times `c`, then plus `a` and `b` (defaults 1, 0, 0, 1). Each 4 x 4 block keeps its pixel indices
+and only its two end colours change, on every mip level, so the picture keeps the quality of its encoder; it takes
+a few milliseconds.
+
+```lua
+-- one picture, any skin tone: darker, warmer
+w3.texture.write([[characters\models\geralt\head\model\h_01_mg__geralt_d02.xbm]], [[mymod\geralt_d02.dds]],
+                 {l = 0.8, a = 3, b = 8})
+```
+
 `w3.texture.release(path)` stops that. The texture keeps the written pixels until the game loads it again.
 
 ## Blend shapes
@@ -1217,11 +1230,24 @@ labels). It stays until it is cleared or the mod is unloaded. An id the game doe
 number of its own (`2112000000` and up) and scripts read it with `GetLocStringById`. Story scenes read their lines
 another way and keep the game's text: `w3.scene.on_line` and `w3.scene.on_choice` change what a scene shows.
 
+```lua
+w3.text.alias(1054181, 2121054181)             -- the game reads line 2121054181 wherever it reads 1054181
+w3.text.alias(1054181, nil)                    -- its own line again
+```
+
+`w3.text.alias(id, other)` makes the game read string `other` in place of `id`: its text, its recording and its lip
+sync, in menus, in scripts and in story scenes. The scenes keep their ids, so a DLC's own lines (their texts and
+voices in the DLC's `.w3strings` and `.w3speech`) stand in for the game's. An alias stays until it is taken off with
+`nil` or its mod is unloaded.
+
 Texts by key (menu labels, option names, item names) can come from text files, one `key = text` per line, in
 `Mods\<modName>\tw3se\strings\<language>.txt` or `tw3se\strings\<language>.txt` (`en.txt`, `de.txt` ...). The game
 shows the text of its language, English when the language has none, and follows a switch of the language in the
 menu. Scripts (`GetLocStringByKey`, `GetLocStringByKeyExt`) and Flash (`[[key]]`) find these keys. `#` starts a
-comment line, `\n` in a text is a line break. TW3SE reads the files once the game runs.
+comment line, `\n` in a text is a line break. TW3SE reads the files once the game runs, and again when one of them
+changes (within about two seconds). A mod that `mods.settings` switches off brings no texts. `w3.strings.reload()`
+reads every strings folder at once and returns the number of keys; a mod's strings folder made while the game runs
+is found this way.
 
 ## The world
 

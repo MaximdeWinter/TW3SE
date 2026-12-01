@@ -353,7 +353,7 @@ void ShowNotice(const std::string& text);  // lua.cpp: a line over the game for 
 const char* CurrentLuaMod();               // lua.cpp: the Lua mod running right now ("" for none)
 
 // --- lockeys.cpp: GetLocStringByKeyExt answers TW3SE's own localisation keys in C (the Lua mods' option pages)
-bool LocKeySet(const char* key, const char* text);  // false when the handler could not go on
+bool LocKeySet(const char* key, const char* text);  // false when the handler could not go on; text nullptr: the key goes
 
 // --- crashreport.cpp: a session that did not end normally leaves tw3se\out\crash_report.txt at the next start
 void FocusStart();  // focus.cpp: the game window gets the keyboard at the start (focus_at_start)
@@ -526,7 +526,11 @@ bool LiveBounds(int id, const float* mn, const float* mx);  // any thread
 // texwrite.cpp: pixels into a loaded texture; TexProbe measures where its D3D12 resource is
 std::string TexProbe(const char* depotPath, const std::wstring& outFile);
 bool TextureWrite(const char* depotPath, const void* rgba8, int w, int h, int mips, std::string* err);  // main thread
-bool TexturePin(const char* depotPath, const std::wstring& ddsFile, std::string* err);  // w3.texture.write, main thread
+struct TexTint {  // a tone in CIE Lab: L* times l, a* and b* times c, then plus a and plus b
+    float l = 1, a = 0, b = 0, c = 1;
+};
+bool TexturePin(const char* depotPath, const std::wstring& ddsFile, std::string* err,
+                const TexTint* tint = nullptr);  // w3.texture.write, main thread
 bool TextureUnpin(const char* depotPath);                                                // w3.texture.release
 void UiFrameTimes(uint64_t* frames, uint64_t* us, uint64_t* publishUs, bool reset);  // ui.cpp, overlaystats
 void InstallStreamlineWatch();      // slui.cpp: the game's Streamline tags watched (overlay start)
@@ -673,6 +677,11 @@ bool LocTextSet(uint32_t id, const char* text, const std::string& owner);
 bool LocTextClear(uint32_t id);
 int LocTextDropOwner(const std::string& owner);
 int LocTextCount();
+// localias.cpp: one string id read in place of another (text, voice and lip sync of a line)
+bool LocAliasSet(uint32_t id, uint32_t to, const std::string& owner);
+bool LocAliasClear(uint32_t id);
+int LocAliasDropOwner(const std::string& owner);
+int LocAliasCount();
 void RegisterPresent(TW3SE_PresentCallback callback, void* context);
 int GetBackgroundFps();          // overlay.cpp: the frame cap while another window is in front (0: none)
 void SetBackgroundFps(int fps);

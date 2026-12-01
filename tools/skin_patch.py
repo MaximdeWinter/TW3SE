@@ -218,7 +218,9 @@ def add_cbv(lines, size, register=None, type_name='%tw3se.SkinConsts'):
 
 
 SLOT_REGISTER = 12  # the root constant with the slot of the mesh drawn (b12, space7), set by TW3SE before each draw
-SLOTS = 8           # registered meshes; slot 0 = none (the table's row 0 stays zero)
+SLOTS = 256         # registered meshes; slot 0 = none (the table's row 0 stays zero)
+CAP_BLOCKS = 8      # capsule blocks (skinhook.cpp kCapBlocks): a slot's in its row's w, bits 18-21
+OV_SLOTS = 8        # slots with an overlay (skinhook.cpp kOvSlots)
 
 
 def ensure_declare(lines, decl):
@@ -236,7 +238,7 @@ CAP_ROWS = 3  # rows per capsule and time: a.xyz + radius, b.xyz + strength, fal
 # before), then per slot, capsule, time (0 this frame, 1 the frame before) three rows: a.xyz + radius, b.xyz +
 # strength, falloff + mode (the rest 0).
 CAP_ROW0 = SLOTS + 1
-TABLE_ROWS = CAP_ROW0 + (SLOTS + 1) * CAPS * CAP_ROWS * 2
+TABLE_ROWS = CAP_ROW0 + (CAP_BLOCKS + 1) * CAPS * CAP_ROWS * 2
 
 # Per-vertex weights (a zone mask, stiffness): StructuredBuffer<float> at t14 space7, element 0 always 1. b12's y is
 # where the drawn chunk's weights start (~0: none, element 0 then); the vertex id (SV_VertexID, added to the shader's
@@ -589,8 +591,17 @@ def dqs_code(e, inp):
 
     v = inp['local']
     b0, be, rigid = [zero] * 4, [zero] * 4, [zero] * 3
+    # The hemisphere per vertex: every bone on the side of the vertex's heaviest bone (Blender's rule). The rest side
+    # per bone (w >= 0) blends the pelvis against the thigh once the pelvis turns past ~90 deg from rest (lying poses
+    # tear at the hip).
+    ref, wmax = [qs[0][c] for c in range(4)], ws[0]
+    for k in range(1, 4):
+        gt = e(f'fcmp ogt float {ws[k]}, {wmax}')
+        ref = [sel(gt, qs[k][c], ref[c]) for c in range(4)]
+        wmax = sel(gt, ws[k], wmax)
     for k in range(4):
-        neg = e(f'fcmp olt float {qs[k][3]}, {zero}')
+        dk = add(dot3(qs[k][:3], ref[:3]), mul(qs[k][3], ref[3]))
+        neg = e(f'fcmp olt float {dk}, {zero}')
         wk = sel(neg, sub(zero, ws[k]), ws[k])
         b0 = [add(b0[c], mul(wk, qs[k][c])) for c in range(4)]
         be = [add(be[c], mul(wk, ds[k][c])) for c in range(4)]
@@ -796,7 +807,7 @@ def patch_capsules(text):
         '  %tw3se_cnt = call %dx.types.CBufRet.i32 @dx.op.cbufferLoadLegacy.i32(i32 59, %dx.types.Handle %tw3se_cb, '
         'i32 %tw3se_slot)',
         '  %tw3se_cntw = extractvalue %dx.types.CBufRet.i32 %tw3se_cnt, 3',
-        f'  %tw3se_capb0 = mul i32 %tw3se_slot, {CAPS * CAP_ROWS * 2}',
+        '  %tw3se_cbw = extractvalue %dx.types.CBufRet.i32 %tw3se_cnt, 3', '  %tw3se_cbk0 = lshr i32 %tw3se_cbw, 18', '  %tw3se_cbk = and i32 %tw3se_cbk0, 15', f'  %tw3se_cbkbig = icmp ugt i32 %tw3se_cbk, {CAP_BLOCKS}', '  %tw3se_cblk = select i1 %tw3se_cbkbig, i32 0, i32 %tw3se_cbk', f'  %tw3se_capb0 = mul i32 %tw3se_cblk, {CAPS * CAP_ROWS * 2}',
         f'  %tw3se_capbase = add i32 %tw3se_capb0, {CAP_ROW0}',
     ]
     return cap_normals('\n'.join(out) + '\n'), positions
@@ -1226,7 +1237,7 @@ def patch_rt(text):
             f'  %tw3se_vid = add i32 {tid}, 0',
             '  %tw3se_cnt = call %dx.types.CBufRet.i32 @dx.op.cbufferLoadLegacy.i32(i32 59, %dx.types.Handle %tw3se_cb, '
             'i32 %tw3se_slot)',
-            f'  %tw3se_capb0 = mul i32 %tw3se_slot, {CAPS * CAP_ROWS * 2}',
+            '  %tw3se_cbw = extractvalue %dx.types.CBufRet.i32 %tw3se_cnt, 3', '  %tw3se_cbk0 = lshr i32 %tw3se_cbw, 18', '  %tw3se_cbk = and i32 %tw3se_cbk0, 15', f'  %tw3se_cbkbig = icmp ugt i32 %tw3se_cbk, {CAP_BLOCKS}', '  %tw3se_cblk = select i1 %tw3se_cbkbig, i32 0, i32 %tw3se_cbk', f'  %tw3se_capb0 = mul i32 %tw3se_cblk, {CAPS * CAP_ROWS * 2}',
             f'  %tw3se_capbase = add i32 %tw3se_capb0, {CAP_ROW0}',
             '  %tw3se_cntw = extractvalue %dx.types.CBufRet.i32 %tw3se_cnt, 3',
         ]
@@ -1446,7 +1457,7 @@ def patch_skin_ps(text):
     size = e(f'and i32 {sizew}, 65535')  # bit 16: the material plane is there (a TW3SE that has it sets it)
     mbit = e(f'lshr i32 {sizew}, 16')
     mbit = e(f'and i32 {mbit}, 1')
-    moff = e(f'mul i32 {mbit}, {OVERLAY_MAX * OVERLAY_MAX * SLOTS}')
+    moff = e(f'mul i32 {mbit}, {OVERLAY_MAX * OVERLAY_MAX * OV_SLOTS}')
     has = e(f'icmp ne i32 {slot}, 0')
     sized = e(f'icmp ne i32 {size}, 0')
     on = e(f'and i1 {has}, {sized}')

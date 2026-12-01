@@ -391,6 +391,13 @@ function w3.use(name) end
 ---@return string text, string voice
 function w3.lang() end
 
+---@class w3.strings
+w3.strings = {}
+---Reads every strings folder (Mods\<mod>\tw3se\strings, tw3se\strings) again now, the folder of a mod made while
+---the game runs too. Returns the number of text keys (0 before the game ticks; the first read comes then).
+---@return integer
+function w3.strings.reload() end
+
 ---A text by language ({EN = "Wolf level", DE = "Wolfsstufe"}): the game's language, else EN, else any. A string
 ---stays as it is.
 ---@param t string|table<string, string>
@@ -1327,6 +1334,10 @@ function w3.text.set(id, text) end
 function w3.text.get(id) end
 ---@param id integer
 function w3.text.clear(id) end
+---The game reads string `other` in place of `id`: its text, recording and lip sync, in story scenes too. nil: id's own.
+---@param id integer
+---@param other integer|nil
+function w3.text.alias(id, other) end
 
 ---@class w3.scene
 w3.scene = {}

@@ -1,6 +1,24 @@
 # Changelog
 
-## Next
+## 1.4.5
+
+**New:**
+
+- Texts in `tw3se\strings` are read again while the game runs when a file changes (within about two seconds);
+  `w3.strings.reload()` reads every strings folder at once, the folder of a mod made while the game runs too
+- `w3.text.alias(id, other)`: the game reads another string in place of one, with its text, recording and lip sync,
+  in story scenes too
+- `w3.texture.write(path, dds, tint)`: a BC1 texture put on in a tone (CIE Lab), on every mip level
+- A path written to a soft handle lets go of the loaded resource; its next use loads the new one
+
+**Fixes:**
+
+- A mod switched off in the game's **Mods** menu still brought its texts from `tw3se\strings`
+- A mod loaded again while the game ran could take off another mod's tick or key (a handle was given out twice)
+- A native called from Lua read the argument of the call before it: `ReleaseNoSaveLock` released another lock and
+  the game stopped saving
+
+## 1.4.4
 
 **New:**
 

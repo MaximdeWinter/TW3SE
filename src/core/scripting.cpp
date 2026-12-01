@@ -1749,6 +1749,46 @@ bool CallHandlerGuarded(OpHandler h, void* self, ScriptFrame* frame, void* resul
         return false;
     }
 }
+
+// The VM's "last resolved address" (FINDINGS_OUTPARAM3.md: the 0x0f handler leaves the address of a by-reference
+// argument there; 5.02: witcher3+0x5af84a0). Natives with an int they hand back read their argument through it when
+// it is set (ReleaseNoSaveLock: the lock at that address, set to -1 after), and the VM clears it at the start of every
+// call. A call from Lua left the last one's address in it: ReleaseNoSaveLock released some other lock and the save
+// block of the studio stayed for good (28.11.). Found once at run time: the first rip-relative store in the 0x0f
+// handler (GScriptNativeTable[15]).
+void** LastResolvedSlot() {
+    static void** slot = nullptr;
+    static bool tried = false;
+    if (tried) return slot;
+    tried = true;
+    auto table = reinterpret_cast<OpHandler*>(Address("GScriptNativeTable"));
+    OpHandler h = nullptr;
+    uint8_t b[0x80] = {};
+    if (!table || !SafeRead(table + 0x0f, &h, sizeof h) || !h || !SafeRead(reinterpret_cast<void*>(h), b, sizeof b)) {
+        Log("script VM: the 0x0f handler not readable, a native's last resolved address is not cleared");
+        return nullptr;
+    }
+    for (size_t i = 0; i + 7 <= sizeof b; ++i) {
+        if ((b[i] == 0x48 || b[i] == 0x4c) && b[i + 1] == 0x89 && (b[i + 2] & 0xc7) == 0x05) {
+            int32_t d = 0;
+            memcpy(&d, b + i + 3, 4);
+            slot = reinterpret_cast<void**>(reinterpret_cast<uint8_t*>(h) + i + 7 + d);
+            Log("script VM: the last resolved address at %s", ModOff(reinterpret_cast<uintptr_t>(slot)).c_str());
+            return slot;
+        }
+    }
+    Log("script VM: no store in the 0x0f handler, a native's last resolved address is not cleared");
+    return nullptr;
+}
+
+void ClearLastResolved() {
+    void** slot = LastResolvedSlot();
+    if (!slot) return;
+    __try {
+        *slot = nullptr;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+}
 }  // namespace
 
 std::string AddressPlace(uintptr_t a) { return ModOff(a); }
@@ -1797,6 +1837,7 @@ bool InvokeNative(void* fn, void* self, const uint8_t* code, void* result, bool*
     g_invokeThread = nullptr;
     *reinterpret_cast<void**>(frameMem + 0x28) = g_invokeParams;  // by-value structs (opcode 0x10, lua.cpp BuildArgs)
     g_invokeParams = nullptr;
+    ClearLastResolved();  // (as the VM does at the start of a call: no address of an earlier call's argument)
     bool ok = CallHandlerGuarded(h, self, frame, result);
     if (ok) return true;
     if (faulted) *faulted = true;
